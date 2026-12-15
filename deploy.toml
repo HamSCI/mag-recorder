@@ -189,3 +189,19 @@ kind = "series"
 rate_hz = 1
 socket = "/run/live-publisher/feeds.sock"
 fields = ["x", "y", "z", "rt"]
+
+# ---------------------------------------------------------------------------
+# Identity keys (CLIENT-CONTRACT §14.7).  `smd config reconcile` keeps these
+# keys in step with the station identity (site-profile.toml and
+# coordination.toml) after a move or a wizard re-run.  Keep this block the
+# same as sigmond's FALLBACK table in lib/sigmond/client_identity.py.
+# ---------------------------------------------------------------------------
+
+[[contract.identity]]
+file    = "/etc/mag-recorder/mag-recorder-config.toml"
+restart = ["mag-recorder.service"]
+[contract.identity.keys]
+"station.callsign"    = "call"
+"station.grid_square" = "grid"
+"station.latitude"    = "lat"
+"station.longitude"   = "lon"
