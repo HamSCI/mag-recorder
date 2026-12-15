@@ -108,6 +108,21 @@ class PackageSkipped:
     skipped:      bool = True
 
 
+@dataclass(frozen=True)
+class AlreadyPackaged:
+    """package_day() outcome for a re-run with nothing new: the day was
+    packaged before and its source has not changed since.
+
+    ``queued`` is True when the zip still waits in the queue, False when
+    the uploader has shipped it (and deleted it on ack).  Nothing was
+    built either way; a re-run must neither fail nor queue the day for a
+    second upload."""
+    src_jsonl:        Path
+    out_zip:          Path
+    queued:           bool
+    already_packaged: bool = True
+
+
 def _field(d: dict, key: str) -> Optional[float]:
     """A finite float, or None for a missing/NaN/non-numeric value."""
     try:
@@ -149,6 +164,13 @@ def _zero_marker(spool_dir: Path, date_str: str) -> Path:
     return spool_dir / f"samples-{date_str}.allzero"
 
 
+def _packaged_marker(spool_dir: Path, date_str: str) -> Path:
+    """Holds the source size a built zip came from, so a re-run can tell
+    "nothing new" from "the day grew" even after the uploader deleted the
+    zip on ack."""
+    return spool_dir / f"samples-{date_str}.packaged"
+
+
 def yesterday_utc(now: Optional[datetime] = None) -> str:
     """``YYYY-MM-DD`` for the UTC day before ``now`` (default: real now)."""
     t = now or datetime.now(tz=timezone.utc)
@@ -177,8 +199,13 @@ def package_day(
     module docstring).  ``sample_lines`` counts the samples SHIPPED.
 
     Returns the result, or ``None`` if the source file doesn't exist
-    (nothing to package).  Raises ``FileExistsError`` if the target
-    zip already exists and ``overwrite=False``.
+    (nothing to package).  A re-run is idempotent (AC0G-B4 2026-12-13:
+    every re-run of a day used to raise ``FileExistsError`` and fail the
+    unit with exit 2): without ``overwrite``, a day packaged before whose
+    source has not grown returns ``AlreadyPackaged`` -- the zip is left
+    as it is, or, if the uploader already shipped and deleted it, not
+    rebuilt.  A zip with no record of its source size (built before this
+    rule) is kept too.  A day that has grown since is rebuilt.
 
     ``delete_source`` is opt-in; the safe default is to leave the
     JSONL in place so an operator can re-package or inspect it.  The
@@ -193,8 +220,25 @@ def package_day(
         return None
 
     out = out_zip_path(queue_dir, date_str)
-    if out.exists() and not overwrite:
-        raise FileExistsError(f"refusing to overwrite existing zip: {out}")
+    packaged = _packaged_marker(spool_dir, date_str)
+    size_now = str(src.stat().st_size)
+    try:
+        built_from = packaged.read_text().strip() or None
+    except OSError:
+        built_from = None
+    if not overwrite:
+        if out.exists() and built_from in (None, size_now):
+            logger.info("packager: %s already packaged (%s waits in the "
+                        "queue); nothing new", date_str, out.name)
+            return AlreadyPackaged(src_jsonl=src, out_zip=out, queued=True)
+        if not out.exists() and built_from == size_now:
+            logger.info("packager: %s already packaged and shipped; nothing "
+                        "new", date_str)
+            return AlreadyPackaged(src_jsonl=src, out_zip=out, queued=False)
+        if out.exists():
+            logger.info("packager: %s has grown since %s was built (%s -> %s "
+                        "bytes); rebuilding", date_str, out.name, built_from,
+                        size_now)
 
     # All-zero day: a sensor that NACKs records zeros.  Build nothing.  The
     # marker holds the source size, so the next run stays quiet unless the
@@ -249,6 +293,11 @@ def package_day(
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         raise
+    try:
+        packaged.write_text(size_now + "\n")
+    except OSError as exc:
+        # The zip is built; only re-run detection suffers.
+        logger.warning("packager: cannot write %s: %s", packaged, exc)
     if dropped:
         logger.warning("packager: %s: dropped %d non-sample line(s)",
                        src.name, dropped)

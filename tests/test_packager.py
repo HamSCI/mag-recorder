@@ -89,15 +89,19 @@ def test_package_day_no_jsonl_returns_none(tmp_path: Path):
     assert result is None
 
 
-def test_package_day_refuses_overwrite_by_default(tmp_path: Path):
+def test_package_day_keeps_an_existing_zip_by_default(tmp_path: Path):
+    """A zip already in the queue is never overwritten without --overwrite;
+    the run reports it as already packaged instead of failing (defect 6)."""
     spool = tmp_path / "spool"
     queue = tmp_path / "queue"
     _write_jsonl(spool / "samples-2026-05-12.jsonl")
     queue.mkdir()
     (queue / "OBS2026-05-12T00:00.zip").write_bytes(b"existing")
 
-    with pytest.raises(FileExistsError):
-        package_day(spool, queue, "2026-05-12")
+    result = package_day(spool, queue, "2026-05-12")
+
+    assert getattr(result, "already_packaged", False)
+    assert (queue / "OBS2026-05-12T00:00.zip").read_bytes() == b"existing"
 
 
 def test_package_day_overwrite_when_requested(tmp_path: Path):
@@ -348,3 +352,96 @@ def test_cli_all_zero_day_exits_zero_with_one_line(tmp_path: Path, monkeypatch, 
     msgs = [r.getMessage() for r in caplog.records]
     assert len([m for m in msgs if "all-zero" in m]) == 1
     assert not any("nothing to package" in m for m in msgs)
+
+
+# ── Re-runs (defect 6, AC0G-B4 2026-12-13/14) ───────────────────────────
+# mag-recorder-upload.service failed with exit 2 on every re-run of a day
+# (boot, sdr-recover restore): package_day raised FileExistsError for the
+# zip the first run had built.  A re-run with nothing new must exit 0.
+
+def _cfg(tmp_path: Path) -> Path:
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text(
+        '[station]\npsws_station_id = "S000082"\ninstrument_id = "372"\n'
+        '[paths]\n'
+        f'spool_dir = "{tmp_path}/spool"\n'
+        f'upload_queue_dir = "{tmp_path}/queue"\n'
+        '[simulator]\nenabled = true\n'
+    )
+    return cfg
+
+
+def _cli_package(tmp_path: Path, monkeypatch, date="2026-05-12"):
+    import sys
+    monkeypatch.setattr(sys, "argv", [
+        "mag-recorder", "package", "--config", str(_cfg(tmp_path)), "--date", date])
+    from mag_recorder.cli import main
+    main()
+
+
+def test_cli_package_rerun_with_zip_still_queued_exits_zero(tmp_path, monkeypatch, capsys):
+    _write_jsonl(tmp_path / "spool" / "samples-2026-05-12.jsonl")
+    (tmp_path / "queue").mkdir()
+    _cli_package(tmp_path, monkeypatch)
+    zp = tmp_path / "queue" / "OBS2026-05-12T00:00.zip"
+    first = zp.read_bytes()
+    capsys.readouterr()
+
+    _cli_package(tmp_path, monkeypatch)          # must not raise SystemExit(2)
+
+    out = capsys.readouterr()
+    assert "already packaged" in (out.out + out.err)
+    assert zp.read_bytes() == first
+
+
+def test_cli_package_rerun_after_the_uploader_shipped_does_not_reship(
+        tmp_path, monkeypatch, capsys):
+    """hs-uploader deletes the zip on ack.  A re-run must not rebuild the
+    day and queue it for a second upload."""
+    _write_jsonl(tmp_path / "spool" / "samples-2026-05-12.jsonl")
+    (tmp_path / "queue").mkdir()
+    _cli_package(tmp_path, monkeypatch)
+    zp = tmp_path / "queue" / "OBS2026-05-12T00:00.zip"
+    zp.unlink()                                   # shipped and acked
+    capsys.readouterr()
+
+    _cli_package(tmp_path, monkeypatch)
+
+    assert not zp.exists(), "a shipped day was queued again"
+    out = capsys.readouterr()
+    assert "already packaged" in (out.out + out.err)
+
+
+def test_package_day_rebuilds_when_the_day_has_grown(tmp_path: Path):
+    """New samples for the day since the zip was built: that is something
+    new to package, so the zip is rebuilt with them."""
+    spool = tmp_path / "spool"
+    queue = tmp_path / "queue"
+    src = spool / "samples-2026-05-12.jsonl"
+    _write_jsonl(src, n_samples=2)
+    package_day(spool, queue, "2026-05-12")
+    _write_jsonl(src, n_samples=5)
+
+    result = package_day(spool, queue, "2026-05-12")
+
+    assert isinstance(result, PackageResult)
+    assert result.sample_lines == 5
+
+
+def test_cli_package_real_failure_still_exits_nonzero(tmp_path, monkeypatch):
+    """Idempotent is not silent: a package that cannot be built still fails."""
+    import sys
+    _write_jsonl(tmp_path / "spool" / "samples-2026-05-12.jsonl")
+    (tmp_path / "queue").write_text("not a directory")
+    with pytest.raises((SystemExit, OSError)) as exc:
+        _cli_package(tmp_path, monkeypatch)
+    if isinstance(exc.value, SystemExit):
+        assert exc.value.code not in (0, None)
+
+
+def test_upload_unit_sends_errors_to_the_journal():
+    """B4's exit 2 left no message in the journal: StandardError=inherit
+    sent the error to upload.log with stdout."""
+    txt = (Path(__file__).resolve().parent.parent / "systemd"
+           / "mag-recorder-upload.service").read_text()
+    assert "StandardError=journal" in txt

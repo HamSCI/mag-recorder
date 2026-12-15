@@ -41,7 +41,9 @@ ExecStart=/bin/sh -c 'systemctl is-active --quiet hs-uploader && exit 0; exec /o
 UMask=0002
 
 StandardOutput=append:/var/log/mag-recorder/upload.log
-StandardError=inherit
+# Errors go to the journal: with inherit they followed stdout into
+# upload.log, and B4's exit-2 failures (12-13) left no message in the journal.
+StandardError=journal
 SyslogIdentifier=mag-recorder-upload
 
 # 1 h cap: a daily run of one ~10 MB zip should complete in

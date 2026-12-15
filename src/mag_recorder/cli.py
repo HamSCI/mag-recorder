@@ -421,6 +421,16 @@ def _handle_package(args):
         logger.error("%s", exc)
         sys.exit(2)
 
+    if getattr(result, "already_packaged", False):
+        # A re-run (boot, sdr-recover restore, a second timer firing) with
+        # nothing new.  Exit 0 so the unit moves on to the upload step.
+        where = ("waits in the queue" if result.queued
+                 else "was shipped and acked")
+        logger.info("already packaged %s: %s %s; nothing new",
+                    date_str, result.out_zip.name, where)
+        print(f"already packaged {date_str}: {result.out_zip.name} {where}")
+        return
+
     if getattr(result, "skipped", False):
         # All-zero day: package_day logged why, once.  Build nothing, exit 0
         # so the unit moves on to the upload step.
