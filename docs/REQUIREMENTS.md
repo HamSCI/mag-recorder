@@ -150,7 +150,11 @@ optional local WebSocket consumer (loopback live feed).
   **rotated at UTC midnight** to match the PSWS daily-zip cadence.
 - `MAG-F-012` `[CODE]` ✅ Each spooled line SHALL carry `ts`, `rt` (°C), and
   `x`/`y`/`z` (nT); a `reporter_id` field SHALL be added only when a
-  per-instance config supplies one (dormant — §12).
+  per-instance config supplies one (dormant — §12). A reading that cannot be
+  the field SHALL also carry `flag`: `stuck` when x, y, z repeat to the last
+  digit, `scale` when the total field lies outside 15,000 to 80,000 nT. Flagged
+  samples are kept, never dropped, and `validate` fails while the newest
+  sample carries one.
 
 ### 6.3 Daily packaging
 - `MAG-F-020` `[DOC]` ✅ SHALL package a day's JSONL into

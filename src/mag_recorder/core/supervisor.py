@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -298,6 +299,57 @@ class ZeroGuard:
         return True
 
 
+class SuspectFlag:
+    """Name what is wrong with a reading that cannot be the field.
+
+    ``stuck``: x, y and z repeat to the last digit.  A dead USB adapter makes
+    mag-usb repeat its last reading with ``rt`` at exactly 0; a live sensor's
+    noise changes every sample.  ``scale``: the total field lies outside
+    anything Earth's surface has (about 22,000 to 67,000 nT), as when the
+    sensor comes back from a power loss without its settings.
+
+    The sample is kept and flagged, never dropped or corrected.  Logs on
+    transitions only.  The cure for both is a restart of mag-recorder with
+    the sensor connected.
+    """
+
+    REPEATS = 2                       # identical to this many before it
+    FIELD_NT = (15_000.0, 80_000.0)   # Earth's range with room to spare
+
+    def __init__(self) -> None:
+        self._last = None
+        self._same = 0
+        self._flag: Optional[str] = None
+        self._count = 0
+
+    def check(self, sample: dict) -> Optional[str]:
+        try:
+            xyz = tuple(float(sample[k]) for k in ("x", "y", "z"))
+        except (KeyError, TypeError, ValueError):
+            return None               # not a reading; the packager drops it
+        self._same = self._same + 1 if xyz == self._last else 0
+        self._last = xyz
+        low, high = self.FIELD_NT
+        flag = None
+        if self._same >= (1 if sample.get("rt") == 0 else self.REPEATS):
+            flag = "stuck"
+        elif not low <= math.hypot(*xyz) <= high:
+            flag = "scale"
+        if flag != self._flag:
+            if self._flag:
+                logger.info("magnetometer: %d suspect samples (%s) ended",
+                            self._count, self._flag)
+            if flag:
+                logger.warning(
+                    "magnetometer readings are suspect (%s): total field %.0f nT, "
+                    "rt %s; recording goes on, each sample flagged. Restart "
+                    "mag-recorder with the sensor connected", flag,
+                    math.hypot(*xyz), sample.get("rt"))
+            self._flag, self._count = flag, 0
+        self._count += 1
+        return flag
+
+
 @dataclass
 class SupervisorConfig:
     spool_dir:    Path
@@ -326,6 +378,7 @@ def run_supervisor(cfg: SupervisorConfig, *, stop_event: Optional[threading.Even
     """
     writer = DailySpoolWriter(cfg.spool_dir)
     guard = ZeroGuard()
+    suspect = SuspectFlag()
     try:
         for sample in cfg.source:
             if stop_event is not None and stop_event.is_set():
@@ -338,6 +391,9 @@ def run_supervisor(cfg: SupervisorConfig, *, stop_event: Optional[threading.Even
                         cfg.watchdog_ping()
                     continue
                 restamped = _restamp(sample)
+                flag = suspect.check(sample)
+                if flag:
+                    restamped["flag"] = flag
                 if cfg.reporter_id:
                     restamped["reporter_id"] = cfg.reporter_id
                 writer.write(restamped)

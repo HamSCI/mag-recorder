@@ -8,6 +8,7 @@ mag-recorder is a non-radiod data-source client (§16.5):
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -215,8 +216,28 @@ def _held_archive_count(config: dict) -> int | None:
         return None
 
 
+def _suspect_now(config: dict) -> str | None:
+    """The flag on the newest spooled sample, or None.  Never raises."""
+    try:
+        spool = Path(config.get("paths", {}).get("spool_dir", "/var/lib/mag-recorder"))
+        newest = max(spool.glob("samples-*.jsonl"))
+        with open(newest, "rb") as fh:
+            fh.seek(max(0, newest.stat().st_size - 4096))
+            return json.loads(fh.read().splitlines()[-1]).get("flag")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
 def _collect_issues(config: dict) -> list[dict]:
     issues: list[dict] = []
+    suspect = _suspect_now(config)
+    if suspect:
+        issues.append({
+            "severity": "fail",
+            "instance": _INSTANCE,
+            "message": (f"magnetometer readings are suspect ({suspect}): recorded "
+                        "and flagged; restart mag-recorder with the sensor connected"),
+        })
     station = config.get("station", {})
     mag = config.get("mag", {})
     uploader = config.get("uploader", {})
