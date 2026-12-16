@@ -241,7 +241,7 @@ ask() {
     fi
 
     # Whiptail parses positional defaults whose first character is '-'
-    # as command-line flags ("-92.127977: unknown option" → exit 1),
+    # as command-line flags ("-92.125: unknown option" → exit 1),
     # which the loop below was misinterpreting as Cancel and silently
     # advancing past the field.  Bit it lit up for the geodesy section:
     # latitude (38.x) showed, longitude (-92.x) silently "skipped",
