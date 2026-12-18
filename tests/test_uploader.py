@@ -136,17 +136,54 @@ def test_drain_queue_dry_run_does_not_delete_zips(tmp_path: Path):
     ]
 
 
+class _FakeSftp:
+    """Stands in for ``subprocess.run``.  hs-uploader triggers ingest only
+    after an ``ls -lna`` shows each zip at its sent size, so this answers
+    that listing with every zip a ``put`` sent, at its local size, under the
+    final name (after the ``.part`` rename).  From call ``fail_from`` on,
+    every session fails with rc 2."""
+
+    def __init__(self, fail_from=None):
+        self.calls = 0
+        self.fail_from = fail_from
+        self.remote = {}
+
+    def __call__(self, *args, **kwargs):
+        import posixpath
+        import re
+        from unittest.mock import MagicMock
+        self.calls += 1
+        res = MagicMock()
+        if self.fail_from is not None and self.calls >= self.fail_from:
+            res.returncode = 2
+            res.stdout = b""
+            res.stderr = b"sftp: Connection reset\n"
+            return res
+        out = []
+        for line in kwargs["input"].decode().splitlines():
+            m = re.match(r'put "([^"]*)" "([^"]*)"$', line)
+            if m:
+                self.remote[m.group(2).removesuffix(".part")] = \
+                    Path(m.group(1)).stat().st_size
+                continue
+            m = re.match(r'-?ls -lna(?: "([^"]*)")?$', line)
+            if m:
+                d = m.group(1) or ""
+                out += [f"-rwxr-xr-x    ? 9032     1020 {size:>12} "
+                        f"Dec 12 21:02 {path}"
+                        for path, size in sorted(self.remote.items())
+                        if posixpath.dirname(path) == d]
+        res.returncode = 0
+        res.stdout = ("\n".join(out) + "\n").encode()
+        res.stderr = b""
+        return res
+
+
 def test_drain_queue_real_run_deletes_acked_zips(tmp_path: Path):
     cfg = _config(tmp_path)
     queue = _make_queue(tmp_path, ["2026-05-10", "2026-05-11"])
 
-    def _ok(*args, **kwargs):
-        from unittest.mock import MagicMock
-        res = MagicMock(); res.returncode = 0
-        res.stdout = b""; res.stderr = b""
-        return res
-
-    with patch("subprocess.run", side_effect=_ok):
+    with patch("subprocess.run", side_effect=_FakeSftp()):
         acked, failed, remaining = drain_queue(queue, cfg, dry_run=False)
 
     assert acked == 2
@@ -159,17 +196,9 @@ def test_drain_queue_stops_on_first_failure(tmp_path: Path):
     cfg = _config(tmp_path)
     queue = _make_queue(tmp_path, ["2026-05-10", "2026-05-11", "2026-05-12"])
 
-    call_count = {"n": 0}
-    def _first_ok_then_fail(*args, **kwargs):
-        from unittest.mock import MagicMock
-        call_count["n"] += 1
-        res = MagicMock()
-        res.returncode = 0 if call_count["n"] == 1 else 2
-        res.stdout = b""
-        res.stderr = b"" if call_count["n"] == 1 else b"sftp: Connection reset\n"
-        return res
-
-    with patch("subprocess.run", side_effect=_first_ok_then_fail):
+    # Each zip takes two sessions (put + listing, then the trigger), so the
+    # first zip ships whole and the second fails at its first session.
+    with patch("subprocess.run", side_effect=_FakeSftp(fail_from=3)):
         acked, failed, remaining = drain_queue(queue, cfg, dry_run=False)
 
     assert acked == 1
